@@ -235,6 +235,7 @@ pull_state() {
 report_unpulled() {
   local dir=$1 b up out=""
   while IFS=$'\t' read -r b up; do
+    [ -n "$b" ] || continue
     pull_state "$dir" "$b" "$up"
     [ "$behind" -gt 0 ] || continue
     out+="  │  └─ $b: $behind (from ${up#refs/remotes/})"$'\n'
