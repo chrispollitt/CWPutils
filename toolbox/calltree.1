@@ -1,0 +1,308 @@
+.TH CALLTREE 1 "December 2026" "calltree 1.0" "User Commands"
+.SH NAME
+calltree \- static call tree for bash, python, php, perl, PowerShell and C sources
+
+.SH SYNOPSIS
+.B calltree
+[\-d N] [\-f] [\-s] [\-e NAME] [\-l LANG] [\-r] [\-I DIR]
+[\-\-only\-cmd LIST | \-\-scripts\-only] [\-\-no\-lib] [\-\-no\-uncalled]
+[\-\-no\-check] [\-P DIRS] [\-\-no\-loc] [\-w WIDTH]
+[\-\-color WHEN] [\-\-ascii]
+.I file|dir ...
+
+.B calltree \-\-legend
+
+.SH DESCRIPTION
+.B calltree
+reads source files and prints the tree of calls that the top-level code of each file makes (or that
+.B main()
+makes, for C), following calls into functions defined in the same sources. The code is only read, never
+run: the analysis is static and heuristic (the python scanner uses the
+.B ast
+module, the others use comment/string masking, regular expressions and brace matching), so dynamic things
+such as
+.BR eval ,
+computed function names or a command held in a variable cannot be resolved.
+
+The language is taken from the file extension, then from a shebang line, then from well-known shell
+dot-file names (\&.bash_profile, \&.bashrc ...); use
+.B \-\-lang
+to force it. Supported: bash (also sh, ksh, zsh), python, php, perl, PowerShell (\&.ps1, \&.psm1) and C.
+
+Each call is classified and coloured:
+.TP
+.B internal function
+Defined in the scanned sources. Bold green, with its
+.IR file:line .
+It is followed, so its own calls are shown beneath it. A call that leads back to a function already being
+shown is marked with a yellow recursion sign and not expanded again.
+.TP
+.B script
+A command that runs another scanned script (also through
+.BR php ,
+.BR python ,
+.BR bash ,
+.BR pwsh ,
+.B source
+or a dot-source), whatever its language. Bold green, followed by its arguments and a language tag such as
+.BR [php] .
+The script is looked up in the directory of each input file (and in any
+.B \-I
+directory) and loaded on demand, so only the starting script has to be named.
+.TP
+.B library call
+Anything else that is not a system call: builtins, imported modules, libc, PowerShell cmdlets, bash
+builtins. Cyan. Shown but never descended into.
+.TP
+.B system call
+.BR system() ,
+.BR popen() ,
+.BR exec* ,
+.BR os.system ,
+.BR subprocess.* ,
+backticks,
+.BR qx ,
+pipe
+.BR open() ,
+.BR shell_exec ,
+.BR Start\-Process ,
+.BR Invoke\-Expression ,
+and, in bash and PowerShell, every external command. Bold red, shown as
+.B $ command arguments
+followed, where the command was started through a function, by the function in brackets.
+.PP
+Several identical calls inside one function are collapsed into one line with a count (\fB\(mu3\fR).
+
+.SS Conditional and unreachable calls
+A call that only sometimes runs is flagged with
+.BR "[? reason]" ,
+in yellow. The reasons are
+.BR if ,
+.BR elif ,
+.BR else ,
+.BR unless ,
+.B case
+(switch / case arm),
+.B loop
+(body of for, while, foreach, a comprehension, \fBForEach\-Object\fR),
+.B filter
+(\fBWhere\-Object\fR),
+.B except
+and
+.B catch
+(error handlers),
+.BR && ,
+.BR || ,
+.B ?:
+and
+.B ??
+(right-hand side of a short-circuit operator or ternary),
+.B and
+and
+.B or
+(perl, PowerShell),
+.B lambda
+and
+.B trap SIGNAL
+(a handler registered with bash's
+.BR trap ,
+shown as a call to the handler), and
+.B #ifdef NAME
+for C conditional compilation. Perl statement modifiers (\fBfoo() if $x;\fR) are recognised. Nested
+conditions are shown outermost first, as in
+.BR "[? loop > if]" .
+
+A call that can never run is flagged
+.B [UNREACHABLE]
+(bold magenta): code that follows an unconditional
+.BR exit ,
+.BR return ,
+.BR die ,
+.BR throw ,
+.BR break ,
+.BR continue ,
+.B last
+or
+.B next
+in the same block, the body of
+.B if (0)
+or
+.BR "if (false)" ,
+and C code inside
+.BR "#if 0" .
+A function that is defined but that no call reaches from the roots is listed after them as an extra root
+flagged
+.B [UNCALLED]
+(bold magenta), with the calls it makes below it; functions it alone calls appear only under it.
+Methods the language runs itself (Python and PHP
+.BR __xxx__ ,
+Perl
+.BR DESTROY ,
+.BR AUTOLOAD ,
+.BR import ,
+.BR BEGIN ,
+.BR END )
+are not reported. Use
+.B \-\-no\-uncalled
+to leave these functions out, and
+.B \-e
+to start from a chosen function only.
+.PP
+An external command that is found neither next to the script that runs it, in the other places scripts
+are searched, in the current directory, nor on
+.B PATH
+is flagged
+.B [NOT FOUND]
+(white on red). Only commands whose name is known statically are checked: variables, expressions,
+shell builtins and PowerShell cmdlets are not.
+.B sudo
+and similar prefixes are looked through. The check uses the
+.B PATH
+of the machine
+.B calltree
+runs on, so a command that exists only on the machine the script is meant for is reported; see
+.B \-P
+and
+.BR \-\-no\-check .
+
+.SH OPTIONS
+.TP
+.B \-d, \-\-max\-depth N
+Show at most N levels of calls below each root (the root is level 0). A function whose calls are hidden by
+the limit gets a "\&..." marker.
+.TP
+.B \-f, \-\-functions
+Show function calls: internal functions and library calls.
+.TP
+.B \-s, \-\-system
+Show system calls. With neither \-f nor \-s both are shown. With \-s alone, function nodes are left out
+and what they call is shown in place, under the flags of the call site, giving a flat
+script \-> script \-> command view.
+.TP
+.B \-e, \-\-entry NAME
+Start from the function NAME (repeatable; also
+.I Class.method
+or
+.IR Class::method )
+instead of the top-level code or
+.BR main() .
+.TP
+.B \-l, \-\-lang LANG
+Force the language of all input files: bash, python, php, perl, powershell or c.
+.TP
+.B \-r, \-\-recursive
+Scan directory arguments recursively (default: top level only). Directories named
+.B BAK
+and dot-directories are skipped.
+.TP
+.B \-I, \-\-include DIR
+Also look in DIR for scripts that are run by name (repeatable). The directory of every input file is always
+searched.
+.TP
+.B \-\-only\-cmd LIST
+Of the plain system commands, show only those named in the comma-separated LIST. Calls to scanned scripts
+are always shown.
+.TP
+.B \-\-scripts\-only
+Show only calls to scanned scripts, no other commands.
+.TP
+.B \-\-no\-lib
+Hide library and builtin calls.
+.TP
+.B \-\-no\-uncalled
+Do not list functions that nothing calls.
+.TP
+.B \-\-no\-check
+Do not check whether external commands exist.
+.TP
+.B \-P, \-\-path DIRS
+Also look for commands in DIRS (a list separated like
+.BR PATH ;
+repeatable) before reporting them as not found.
+.TP
+.B \-\-all
+Accepted and ignored: uncalled functions are now always listed unless
+.B \-\-no\-uncalled
+is given.
+.TP
+.B \-\-no\-loc
+Do not show file:line.
+.TP
+.B \-w, \-\-width N
+Truncate command text to N characters (default 70).
+.TP
+.B \-\-color auto|always|never, \-\-no\-color
+Colour output. The default,
+.BR auto ,
+colours only a terminal and honours
+.BR NO_COLOR .
+.TP
+.B \-\-ascii
+Use plain ASCII tree lines.
+.TP
+.B \-\-legend
+Print the colour legend and exit.
+
+.SH ROOTS
+For a script (bash, python, php, perl, PowerShell) the root is the file itself and its children are the
+calls made by its top-level code. For C the root is
+.BR main() .
+When several files are given, a script that another given (or discovered) script runs is shown under its
+caller, not as a root of its own. A file with no top-level calls and no
+.B main()
+prints nothing but a hint: use
+.B \-e
+or
+.BR \-\-all .
+
+.SH EXAMPLES
+Everything a shell script does, including the scripts it runs:
+.RS
+.B calltree update_ssl.sh
+.RE
+
+Only the chain of scripts and the one network command that matters:
+.RS
+.B calltree \-s \-\-only\-cmd curl update_ssl.sh
+.RE
+
+Two levels of function calls, no library noise, no colour:
+.RS
+.B calltree \-f \-\-no\-lib \-d 2 \-\-no\-color tool.py
+.RE
+
+What \fBmain\fR of a C program calls:
+.RS
+.B calltree prog.c util.c
+.RE
+
+Start from one function:
+.RS
+.B calltree \-e Greeter.greet module.py
+.RE
+
+.SH EXIT STATUS
+.TP
+.B 0
+A tree was printed.
+.TP
+.B 1
+Nothing to show (no entry point, no readable input).
+.TP
+.B 2
+Usage error.
+
+.SH LIMITATIONS
+Calls are matched by name. Methods called on a variable are matched to a method of that name defined in the
+scanned sources, which can pick the wrong class when several define it. Aliases, indirect calls and
+generated code are not seen. Loop bodies are flagged as conditional even though most loops run at least
+once. Reachability is judged only from the structure of one block: a function that is only ever called from
+dead code is not marked.
+
+.SH AUTHOR
+Chris Pollitt.
+
+.SH SEE ALSO
+.BR ctags (1),
+.BR cflow (1),
+.BR pyan (1)

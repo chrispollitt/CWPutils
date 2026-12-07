@@ -16,18 +16,19 @@ or bash for `fixperms` and `gitcheck`); no build step or third-party packages ar
 | [`termprobe`](#termprobe) | Find out what survives the trip between a program and its terminal (colour queries, key and mouse input, ConPTY/ssh damage) |
 | [`wincygterm`](#wincygterm) | Run Cygwin programs on a real pty inside Windows Terminal (fixes OSC colour queries and ncurses input) |
 | [`fixperms`](#fixperms) | Repair owner, mode and ACL of files created from an elevated (administrator) Cygwin shell |
+| [`calltree`](#calltree) | Static call tree of bash, Python, PHP, Perl, C and PowerShell programs: colour-coded function and command calls, following scripts across languages, with conditional and unreachable calls flagged |
 | [`gitcheck`](#gitcheck) | Report uncommitted changes and unpushed commits in every repo under a directory, and optionally commit, push and clone missing GitHub repos |
 | [`clean-user-cache.ps1`](#clean-user-cacheps1) | Preview or remove old per-user temporary files and browser caches; optionally schedule daily cleanup |
 
 Full details for each tool are in its man page (`cut2.1`, `pullout.1`,
 `rpullout.1`, `ghgrep.1`, `lvgrep.1`, `tcping.1`, `termprobe.1`, `wincygterm.1`,
-`fixperms.1`, `gitcheck.1`); this
+`calltree.1`, `fixperms.1`, `gitcheck.1`); this
 file is a quick-start summary.
 
 ## Requirements
 
 Python 3.8+ and nothing else. All the Python scripts use only the standard
-library (`argparse`, `re`, `socket`, `sys`). `fixperms` needs bash 4+ and
+library (`argparse`, `ast`, `re`, `socket`, `sys`). `fixperms` needs bash 4+ and
 the usual coreutils plus `getfacl`/`setfacl` (part of Cygwin's base install).
 `gitcheck` needs bash 4.4+ and git; the GitHub CLI `gh` is optional.
 `clean-user-cache.ps1` uses built-in Windows PowerShell and Task Scheduler cmdlets.
@@ -289,6 +290,40 @@ Processing CWPutils...
 - `-u` lists your GitHub repositories that have no directory of the same name here (needs `gh`); with `-i` it offers to clone each one.
 - Subdirectories that are not repositories are flagged, except names like `tmp`, `BAK`, `old` or `*.bak` (any case) and anything listed in `~/.config/gitcheck/ignore` (name patterns, or full paths starting with `/`). With `-i`, answering `g` to a flagged directory makes it a new repo (`git init`, add or ignore its files, an initial commit, then optionally `gh repo create` as private or public and push); answering `i` adds it to the ignore file.
 - Answering `n` to setting an upstream marks the branch local-only (`branch.NAME.gitcheckNoUpstream` in the repo's config), and `n` to cloning adds the repo to `~/.config/gitcheck/noclone`, so neither is asked about again.
+
+## calltree
+
+Print the call tree of a program, statically: it never runs your code. It
+reads bash, Python, PHP, Perl, C and PowerShell, and when a script runs
+another scanned script (`./helper.php`, `python tool.py`, `source lib.sh`)
+it follows the call into that file, whatever its language. Library calls are
+shown but not descended into. Calls that only sometimes run, or can never run,
+are flagged, as are functions that nothing calls (listed after the real roots)
+and external commands that are found neither next to the scripts nor on `PATH`.
+
+```bash
+calltree update_ssl.sh                 # functions, scripts and library calls
+calltree -s update_ssl.sh              # only scripts and external commands, with the functions flattened away
+calltree -s --only-cmd curl *.sh       # follow scripts, show only curl calls
+calltree -d 2 -f prog.c                # two levels deep, functions only (no system calls)
+calltree -e main prog.py               # start at one function instead of the entry points
+```
+
+```
+top.sh
+|-- get [? loop]
+|   |-- $ curl -s http://x
+|   `-- helper.php a b [php]
+|       `-- $ uname [system]
+`-- $ ls -l
+```
+
+- `-d N` limits the depth (the root is 0); `-f` shows function calls only, `-s` system calls and scripts only (alone, it flattens the functions); give both, or neither, for everything.
+- Colours: internal functions bold green, library calls cyan, system calls and external commands bold red, recursion yellow `↻`, conditional calls yellow `[? reason]`, unreachable calls and uncalled functions bold magenta `[UNREACHABLE]` / `[UNCALLED]`, missing commands white on red `[NOT FOUND]`. `--legend` prints the key; `--ascii` and `--color never` give plain output.
+- `[? reason]` is one of `if`, `elif`, `else`, `unless`, `case`, `loop`, `filter`, `except`, `catch`, `&&`, `||`, `?:`, `??`, `and`, `or`, `lambda`, `trap SIG` or `#ifdef NAME`. `[UNREACHABLE]` marks code after `exit`, `return`, `die`, `throw`, `break` or `continue`, behind `if (0)` / `if (false)`, or inside `#if 0`.
+- `[UNCALLED]` marks a function that no call reaches (`--no-uncalled` hides them); `[NOT FOUND]` a command that is not beside the script, in the current directory or on `PATH` (`-P DIRS` adds places to look, `--no-check` turns the check off). Variables, builtins and cmdlets are not checked, and the check uses this machine's `PATH`.
+- Roots are the scripts that no other scanned script calls, or the entry points `-e` names; `-r` scans directories recursively and `-I DIR` adds places to look for called scripts. `--no-lib` hides library calls.
+- Analysis is by parsing (Python's `ast`) and masked regular expressions (the other languages), so dynamic calls (`$fn()`, `eval`, computed script names) cannot be followed; see the man page.
 
 ## clean-user-cache.ps1
 
