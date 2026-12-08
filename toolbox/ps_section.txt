@@ -1,0 +1,204 @@
+# -------------------------------------------------------------- PowerShell --
+PS_KW = set('''if elseif else while until for foreach switch do try catch finally function filter workflow
+param return throw exit break continue trap begin process end in using class enum data dynamicparam
+default parallel sequence inlinescript'''.split())
+PS_PAREN_KW = {'if', 'elseif', 'while', 'until', 'for', 'foreach', 'switch', 'catch', 'trap'}
+PS_ALIASES = set(\'\'\'echo write cd chdir ls dir cat type cp copy mv move rm del erase rd rmdir md
+mkdir ri sort select where foreach gc gci gi gl gm gp gps gsv sc si sl sp sv ni nv oh ft fl fw fc h
+history kill ps pwd r rv sleep sls tee cls clear clv diff epal etsn gal ipcsv ipmo irm iwr icm man
+more popd pushd measure compare group ogv sal spps spsv sasv gcm gwmi gv ac clc cvpa ren rni rnp nal
+gu\'\'\'.split())
+PS_RUN = {'start-process', 'start', 'saps', 'invoke-expression', 'iex', 'invoke-item', 'ii'}
+PS_CMDLET = re.compile(r'^[A-Za-z]+-[A-Za-z]\w*$')
+_PS_FUNC = re.compile(r'(?i)\b(?:function|filter|workflow)\s+(?:(?:global|script|local|private):)?'
+                      r'([A-Za-z_][\w.-]*)\s*(?:\([^)]*\))?\s*\{')
+_PS_WORD = re.compile(r'[A-Za-z_.\\/~][^\s;|&(){}\x01<>,\'"`$@\[\]=]*')
+_PS_CALLOP = re.compile(r'(?:^|(?<=[;\n{}(|=]))[ \t]*&[ \t]*("\x01*"|\'\x01*\')')
+_PS_DOT = re.compile(r'(?:^|(?<=[;\n{}(|]))[ \t]*\.[ \t]+([^\s;|&(){}\x01]+)')
+_PS_STATIC = re.compile(r'\[([A-Za-z][\w.]*)\]::([A-Za-z_]\w*)\s*\(')
+_PS_METHOD = re.compile(r'\$[\w:]+(?:\.\w+)*?\.([A-Za-z_]\w*)\s*\(')
+
+
+def ps_is_lib(name):
+    return bool(PS_CMDLET.match(name)) or name.lower() in PS_ALIASES
+
+
+def mask_ps(src):
+    n, out, stack, i = len(src), list(src), [], 0
+    while i < n:
+        c = src[i]
+        top = stack[-1][0] if stack else None
+        if top == 'dq':
+            if c == '`':
+                fill_range(out, i, i + 2)
+                i += 2
+            elif c == '"':
+                if src.startswith('""', i):
+                    fill_range(out, i, i + 2)
+                    i += 2
+                else:
+                    stack.pop()
+                    i += 1
+            elif c == '$' and src.startswith('$(', i):
+                stack.append(['cmd', 1])
+                i += 2
+            else:
+                if c != '\n':
+                    out[i] = FILL
+                i += 1
+            continue
+        if c == '`':
+            if i + 1 < n and src[i + 1] == '\n':
+                out[i] = out[i + 1] = ' '
+            else:
+                fill_range(out, i, i + 2)
+            i += 2
+        elif c == '<' and src.startswith('<#', i):
+            j = src.find('#>', i + 2)
+            j = n if j < 0 else j + 2
+            fill_range(out, i, j, ' ')
+            i = j
+        elif c == '#' and (i == 0 or src[i - 1] in ' \t\n;{}()|,'):
+            j = src.find('\n', i)
+            j = n if j < 0 else j
+            fill_range(out, i, j, ' ')
+            i = j
+        elif c == '@' and src[i + 1:i + 2] in ('"', "'") and re.match(r'[ \t]*\n', src[i + 2:i + 60]):
+            q = src[i + 1]
+            e = re.compile(r'(?m)^' + q + '@').search(src, i + 2)
+            fill_range(out, i + 2, e.start() if e else n)
+            i = e.end() if e else n
+        elif c == "'":
+            j = i + 1
+            while j < n:
+                if src[j] == "'":
+                    if src.startswith("''", j):
+                        j += 2
+                        continue
+                    break
+                j += 1
+            fill_range(out, i + 1, j)
+            i = j + 1
+        elif c == '"':
+            stack.append(['dq'])
+            i += 1
+        elif c == '$' and src.startswith('$(', i):
+            stack.append(['cmd', 1])
+            i += 2
+        elif c == '(' and top == 'cmd':
+            stack[-1][1] += 1
+            i += 1
+        elif c == ')' and top == 'cmd':
+            stack[-1][1] -= 1
+            if stack[-1][1] == 0:
+                stack.pop()
+            i += 1
+        else:
+            i += 1
+    return ''.join(out)
+
+
+def _ps_cmd_end(seg, i):
+    d, n = 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c in '([{':
+            d += 1
+        elif c in ')]}':
+            d -= 1
+            if d < 0:
+                return i
+        elif d == 0 and (c in ';\n|' or seg.startswith('&&', i)):
+            return i
+        i += 1
+    return n
+
+
+def _ps_run_detail(name, args):
+    toks = args.split()
+    low = [t.lower() for t in toks]
+    if name.lower() in ('invoke-expression', 'iex'):
+        return args.strip('\'" ') or '?'
+    for k, t in enumerate(low):
+        if t in ('-filepath', '-path', '-literalpath') and k + 1 < len(toks):
+            return toks[k + 1].strip('\'"')
+    for t in toks:
+        if not t.startswith('-'):
+            return t.strip('\'"')
+    return '?'
+
+
+def scan_ps(seg, base, orig, lines):
+    found = {}                                   # offset in seg -> Call
+
+    def args_of(e):
+        end = _ps_cmd_end(seg, e)
+        return clean_args(orig[base + e:base + end], seg[e:end])
+
+    def command(s, name, e):
+        args = args_of(e)
+        if name.lower() in PS_RUN:
+            c = Call(name, base + s, lines(base + s), kind='sys', via=name,
+                     detail=_ps_run_detail(name, args))
+        else:
+            c = Call(name, base + s, lines(base + s), kind='cmd', detail=args)
+        found.setdefault(s, c)
+
+    for m in _PS_CALLOP.finditer(seg):                         # & "c:\path\tool.exe" args
+        s, e = m.start(1), m.end(1)
+        tgt = orig[base + s + 1:base + e - 1].strip()
+        if tgt and not tgt.startswith('$'):
+            command(s, tgt, e)
+    for m in _PS_DOT.finditer(seg):                            # . .\lib.ps1
+        found.setdefault(m.start(1), Call('.', base + m.start(1), lines(base + m.start(1)),
+                                          kind='cmd', detail=m.group(1)))
+    for m in _PS_WORD.finditer(seg):
+        s, e, w = m.start(), m.end(), m.group()
+        if w in ('.', '..') or w.endswith(':') or w.lower() in PS_KW:
+            continue
+        k = s - 1
+        while k >= 0 and seg[k] in ' \t':
+            k -= 1
+        pc = seg[k] if k >= 0 else '\n'
+        if pc not in ';\n{}(|&=':
+            continue
+        if pc == '(':                                         # Name( ... ) is a call, not a group
+            pm = re.search(r'([\w\]]+)$', seg[max(0, k - 24):k])
+            if pm and pm.group(1).lower() not in PS_PAREN_KW:
+                continue
+        nxt = seg[_ws(seg, e):_ws(seg, e) + 2]
+        if nxt[:1] == '=' and nxt != '==':
+            continue
+        if nxt[:1] == '{' and not PS_CMDLET.match(w):         # switch label
+            continue
+        command(s, w, e)
+    for m in _PS_STATIC.finditer(seg):
+        s = m.start()
+        found.setdefault(s, Call(m.group(2), base + s, lines(base + s), qual='?', lib=True,
+                                 full='[%s]::%s' % (m.group(1), m.group(2))))
+    for m in _PS_METHOD.finditer(seg):
+        s = m.start(1)
+        found.setdefault(s, Call(m.group(1), base + s, lines(base + s), qual='?', lib=True,
+                                 full='$obj.' + m.group(1)))
+    calls = [found[s] for s in sorted(found)]
+    annotate([(c.pos - base, c) for c in calls], seg, 'powershell')
+    return calls
+
+
+def extract_powershell(prog, path, text):
+    m, lines, stem = mask_ps(text), Lines(text), module_stem(path)
+    funcs = []
+    for fm in _PS_FUNC.finditer(m):
+        o = fm.end() - 1
+        funcs.append((fm.group(1), fm.start(1), o, match_close(m, o)))
+    excl = [(o, c + 1) for _, _, o, c in funcs]
+    for name, npos, o, c in funcs:
+        f = Func(name, path, lines(npos), 'powershell', module=stem)
+        inner = [(a, b) for a, b in excl if o < a and b <= c]
+        f.calls = scan_ps(region(m, o + 1, c, inner), o + 1, text, lines)
+        prog.add(f)
+    top = Func(os.path.basename(path), path, 1, 'powershell', module=stem, top=True)
+    top.calls = scan_ps(region(m, 0, len(m), excl), 0, text, lines)
+    prog.add(top)
+
+

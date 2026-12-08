@@ -1,0 +1,2 @@
+param($Flag)
+ipconfig /all
